@@ -30,9 +30,12 @@ def build_proxy_url(vendor: dict) -> str:
 
 
 def _normalize_raw(raw: str) -> str:
-    """完整代理串兼容三形态：完整 URL / host:port:user:pass / host:port。"""
+    """完整代理串兼容四形态：完整 URL / user:pass@host:port / host:port:user:pass / host:port。"""
     if "://" in raw:
         return raw
+    # user:pass@host:port（@ 在前）：只缺 scheme，补 http:// 即可
+    if "@" in raw:
+        return f"http://{raw}"
     parts = raw.split(":")
     if len(parts) == 4:
         host, port, user, pwd = parts
