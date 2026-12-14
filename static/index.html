@@ -32,6 +32,7 @@
   <nav class="tabs">
     <button class="tab active" data-tab="vendors">厂商管理</button>
     <button class="tab" data-tab="runs">测试任务</button>
+    <button class="tab" data-tab="bench">并发测试</button>
     <button class="tab" data-tab="monitor">运行监控</button>
     <button class="tab" data-tab="compare">对比分析</button>
   </nav>
@@ -86,6 +87,54 @@
           <th>ID</th><th>名称</th><th>厂商</th><th>时长 / 间隔</th><th>状态</th><th>开始时间</th><th>采样</th><th>操作</th>
         </tr></thead>
         <tbody id="runs-body"></tbody>
+      </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 并发测试 -->
+  <section id="tab-bench" class="panel">
+    <div class="card">
+      <h3>新建真实并发测试</h3>
+      <div class="form-grid">
+        <label>目标厂商
+          <select id="bench-vendor" style="min-width:220px"></select>
+        </label>
+        <label>并发档位（逗号分隔，逐步爬升）<input id="bench-levels" value="1,2,4,8,16,32,64,128"></label>
+        <label>每档时长（秒）<input id="bench-seconds" type="number" value="5" min="2" max="30" step="1"></label>
+        <label>档间冷却（秒）<input id="bench-cooldown" type="number" value="1" min="0" max="10" step="1"></label>
+        <label>单请求超时（秒）<input id="bench-timeout" type="number" value="10" min="3" step="1"></label>
+        <label class="inline" style="align-self:end">智能爬升 <input id="bench-ramp" type="checkbox" checked> <span class="hint">成功率骤降或 reqs 不再增长时自动停止</span></label>
+        <label class="wide">目标端点<input id="bench-target" value="https://ifconfig.me/ip"></label>
+      </div>
+      <div class="toolbar">
+        <button id="btn-start-bench" class="btn primary">▶ 启动并发测试</button>
+        <span class="hint">从小并发逐档加压，实测每档真实每秒请求数（reqs）；智能爬升会在隧道达到并发上限后自动收档。</span>
+      </div>
+    </div>
+    <div id="bench-live" class="card" style="display:none">
+      <h3>实时进度 <span id="bench-live-status" class="chip st-running">运行中</span></h3>
+      <div class="toolbar" id="bench-live-bar">
+        <span id="bench-live-text" class="hint"></span>
+        <button id="btn-stop-bench" class="btn danger small">■ 停止测试</button>
+      </div>
+      <div class="scroll-x">
+      <table id="bench-live-table">
+        <thead><tr>
+          <th>档位</th><th>状态</th><th>请求数</th><th>成功</th><th>成功率</th><th>实际 reqs/s</th><th>成功 reqs/s</th><th>平均延迟</th><th>P50</th><th>去重出口IP</th><th>错误摘要</th>
+        </tr></thead>
+        <tbody id="bench-live-body"></tbody>
+      </table>
+      </div>
+    </div>
+    <div class="card">
+      <h3>历史并发测试</h3>
+      <div class="scroll-x">
+      <table id="bench-table">
+        <thead><tr>
+          <th>ID</th><th>厂商</th><th>档位</th><th>状态</th><th>开始时间</th><th>结论</th><th>操作</th>
+        </tr></thead>
+        <tbody id="bench-body"></tbody>
       </table>
       </div>
     </div>

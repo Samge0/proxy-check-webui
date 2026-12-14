@@ -8,6 +8,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
 ));
 
 const STATUS_LABEL = { running: '运行中', completed: '已完成', stopped: '已停止', interrupted: '已中断' };
+const BENCH_LEVEL_STATUS = { pending: '等待', running: '压测中', done: '完成', skipped: '已跳过', interrupted: '已中断' };
 
 const state = {
   vendors: [],
@@ -17,6 +18,8 @@ const state = {
   editingVendorId: null,
   monitorRunId: null,
   pollTimer: null,
+  benchTimer: null,
+  benchTestId: null,
 };
 
 async function api(url, options = {}) {
@@ -41,6 +44,7 @@ function switchTab(name) {
   $$('.tab').forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === name));
   $$('.panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${name}`));
   if (name === 'monitor') startPolling(); else stopPolling();
+  if (name === 'bench') startBenchPolling(); else stopBenchPolling();
 }
 
 function goCompare(runId) {
@@ -56,6 +60,7 @@ async function loadVendors() {
   state.vendors = await api('/api/vendors');
   renderVendors();
   renderVendorPicker();
+  renderBenchVendorPicker();
 }
 
 function maskRaw(raw) {
@@ -244,6 +249,154 @@ async function confirmBatchDelete() {
     await loadRuns();
   } catch (err) {
     $('#batch-delete-modal').close();
+    alert(err.message);
+  }
+}
+
+/* ---------- 并发测试 ---------- */
+
+function renderBenchVendorPicker() {
+  const sel = $('#bench-vendor');
+  const usable = state.vendors.filter((v) => v.enabled);
+  sel.innerHTML = usable.length
+    ? usable.map((v) => `<option value="${v.id}">${esc(v.name)}</option>`).join('')
+    : '<option value="">（暂无启用的厂商）</option>';
+}
+
+function benchLevelCell(lv) {
+  const running = lv.status === 'running';
+  const live = running && state.benchLive;
+  const done = lv.status === 'done';
+  const reqs = live ? live.current_requests : (lv.requests ?? '—');
+  const okN = live ? live.current_ok : (lv.ok ?? '—');
+  const rate = done && lv.requests ? `${((lv.ok / lv.requests) * 100).toFixed(1)}%` : (running ? '…' : '—');
+  const rps = done ? (lv.actual_rps ?? '—') : (running ? (state.benchLive ? (state.benchLive.current_rps || '…') : '…') : '—');
+  const okRps = done ? (lv.ok_rps ?? '—') : '—';
+  const avgLat = done ? (lv.avg_latency_ms ?? '—') : '—';
+  const p50 = done ? (lv.p50_latency_ms ?? '—') : '—';
+  const uniq = done ? (lv.unique_ips ?? '—') : '—';
+  const errs = done || lv.status === 'interrupted' ? (lv.errors || '') : '';
+  const stCls = lv.status === 'done' ? 'ok' : (lv.status === 'running' ? 'st-running' : 'off');
+  return `<tr>
+    <td><b>${lv.level}</b> 并发</td>
+    <td><span class="chip ${stCls}">${BENCH_LEVEL_STATUS[lv.status] || lv.status}</span></td>
+    <td>${reqs}</td>
+    <td>${okN}</td>
+    <td>${rate}</td>
+    <td class="mono"><b>${rps}</b></td>
+    <td class="mono">${okRps}</td>
+    <td>${avgLat === '—' ? '—' : avgLat + 'ms'}</td>
+    <td>${p50 === '—' ? '—' : p50 + 'ms'}</td>
+    <td>${uniq}</td>
+    <td class="small err" title="${esc(errs)}">${esc(errs)}</td>
+  </tr>`;
+}
+
+function benchSummaryText(levels) {
+  const dones = levels.filter((l) => l.status === 'done');
+  if (!dones.length) return '';
+  const best = dones.reduce((a, b) => ((b.ok_rps || 0) > (a.ok_rps || 0) ? b : a));
+  const capped = dones.some((l) => l.status === 'done' && l.ok / Math.max(1, l.requests) < 0.9);
+  const parts = [`峰值 ${best.ok_rps} reqs/s（${best.level} 并发，成功率 ${((best.ok / Math.max(1, best.requests)) * 100).toFixed(1)}%）`];
+  if (capped) parts.push('高并发档成功率骤降，隧道并发上限在其前一档附近');
+  return parts.join('；');
+}
+
+async function pollBench() {
+  const testId = state.benchTestId;
+  if (!testId) { $('#bench-live').style.display = 'none'; return; }
+  let data;
+  try { data = await api(`/api/bench/${testId}`); } catch { return; }
+  const live = data.live;
+  state.benchLive = live || null;
+  const box = $('#bench-live');
+  box.style.display = '';
+  const st = live ? 'running' : (data.test.status || 'completed');
+  const stLabel = { running: '运行中', completed: '已完成', stopped: '已停止', interrupted: '已中断' }[st] || st;
+  $('#bench-live-status').className = `chip st-${st}`;
+  $('#bench-live-status').textContent = stLabel;
+  if (live) {
+    const cur = live.current_level;
+    const lvText = cur ? `当前压到 <b>${cur}</b> 并发（第 ${Math.min(live.level_seq + 1, live.total_levels)}/${live.total_levels} 档）` : '准备中…';
+    $('#bench-live-text').innerHTML = `${lvText} · 本档已发 <b>${live.current_requests}</b> 请求 · 实时 <b>${live.current_rps || 0}</b> reqs/s · 累计成功 ${live.ok_count}/${live.requests_done}`;
+  } else {
+    const err = data.test.error ? ` · <span style="color:#b91c1c">${esc(data.test.error)}</span>` : '';
+    $('#bench-live-text').innerHTML = `测试已结束${err} · ${benchSummaryText(data.levels)}`;
+  }
+  $('#bench-live-body').innerHTML = data.levels.map(benchLevelCell).join('') || '<tr><td colspan="11" class="empty">等待档位开始…</td></tr>';
+  $('#btn-stop-bench').disabled = !live;
+  if (!live) {
+    state.benchTestId = null;
+    stopBenchPolling();
+    await loadBenchHistory();
+  }
+}
+
+function startBenchPolling() {
+  stopBenchPolling();
+  if (state.benchTestId) {
+    pollBench();
+    state.benchTimer = setInterval(pollBench, 1000);
+  }
+  loadBenchHistory();
+}
+
+function stopBenchPolling() {
+  if (state.benchTimer) clearInterval(state.benchTimer);
+  state.benchTimer = null;
+}
+
+async function loadBenchHistory() {
+  const rows = await api('/api/bench');
+  const tbody = $('#bench-body');
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="empty">还没有并发测试记录，上方发起一次即可。</td></tr>';
+    return;
+  }
+  tbody.innerHTML = rows.map((r) => {
+    const st = r.status;
+    const cls = st === 'completed' ? 'ok' : (st === 'running' ? 'st-running' : (st === 'stopped' ? 'st-stopped' : 'st-interrupted'));
+    return `<tr>
+      <td>${r.id}</td>
+      <td><b>${esc(r.vendor_name || `#${r.vendor_id}(已删)`)}</b></td>
+      <td class="mono">${esc(r.levels)}</td>
+      <td><span class="chip ${cls}">${STATUS_LABEL[st] || st}${r.alive ? ' ●' : ''}</span></td>
+      <td class="mono">${esc(r.started_at)}</td>
+      <td id="bench-sum-${r.id}" class="small">—</td>
+      <td class="actions">
+        <button class="btn small" data-act="bench-view" data-id="${r.id}">查看</button>
+        ${r.alive ? `<button class="btn small danger" data-act="bench-stop" data-id="${r.id}">停止</button>` : `<button class="btn small danger" data-act="bench-del" data-id="${r.id}">删除</button>`}
+      </td>
+    </tr>`;
+  }).join('');
+  // 结论列：取每条记录的档位数据算峰值
+  for (const r of rows.filter((x) => !x.alive)) {
+    try {
+      const d = await api(`/api/bench/${r.id}`);
+      $(`#bench-sum-${r.id}`).textContent = benchSummaryText(d.levels) || '—';
+    } catch { /* 历史行结论加载失败不影响列表 */ }
+  }
+}
+
+async function startBench() {
+  const vendorId = Number($('#bench-vendor').value);
+  if (!vendorId) { alert('请先在「厂商管理」添加并启用厂商'); return; }
+  const payload = {
+    vendor_id: vendorId,
+    levels: $('#bench-levels').value.trim(),
+    ramp: $('#bench-ramp').checked,
+    seconds_per_level: Number($('#bench-seconds').value) || 5,
+    cooldown_seconds: Number($('#bench-cooldown').value) || 1,
+    timeout_seconds: Number($('#bench-timeout').value) || 10,
+    target_url: $('#bench-target').value.trim(),
+  };
+  try {
+    const r = await post('/api/bench', payload);
+    state.benchTestId = r.id;
+    state.benchLive = null;
+    switchTab('bench');
+    startBenchPolling();
+  } catch (err) {
     alert(err.message);
   }
 }
@@ -506,6 +659,31 @@ function bind() {
   $('#btn-refresh-compare').addEventListener('click', async () => { await loadRuns(); renderCompare(); });
   $('#cmp-threshold').addEventListener('change', renderCompare);
   $('#detail-vendor').addEventListener('change', loadSamples);
+
+  $('#btn-start-bench').addEventListener('click', startBench);
+  $('#btn-stop-bench').addEventListener('click', async () => {
+    const id = state.benchTestId;
+    if (!id || !confirm(`确认停止并发测试 #${id}？`)) return;
+    await post(`/api/bench/${id}/stop`);
+    setTimeout(() => { if (state.benchTestId) pollBench(); }, 400);
+  });
+  $('#bench-table').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const id = Number(btn.dataset.id);
+    if (btn.dataset.act === 'bench-view') { state.benchTestId = id; state.benchLive = null; switchTab('bench'); startBenchPolling(); }
+    if (btn.dataset.act === 'bench-stop') {
+      if (!confirm(`确认停止并发测试 #${id}？`)) return;
+      await post(`/api/bench/${id}/stop`);
+      await loadBenchHistory();
+    }
+    if (btn.dataset.act === 'bench-del') {
+      if (!confirm(`确认删除并发测试 #${id} 及其档位明细？`)) return;
+      await api(`/api/bench/${id}`, { method: 'DELETE' });
+      if (state.benchTestId === id) { state.benchTestId = null; stopBenchPolling(); $('#bench-live').style.display = 'none'; }
+      await loadBenchHistory();
+    }
+  });
 }
 
 async function boot() {
@@ -513,6 +691,7 @@ async function boot() {
   await loadVendors();
   await loadRuns();
   renderCompare();
+  await loadBenchHistory();
 }
 
 boot();

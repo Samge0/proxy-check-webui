@@ -48,6 +48,38 @@ CREATE TABLE IF NOT EXISTS samples (
     error TEXT,
     endpoint TEXT
 );
+CREATE TABLE IF NOT EXISTS bench_tests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    vendor_id INTEGER NOT NULL,
+    target_url TEXT NOT NULL,
+    timeout_seconds INTEGER NOT NULL DEFAULT 10,
+    levels TEXT NOT NULL,
+    ramp INTEGER NOT NULL DEFAULT 1,
+    seconds_per_level REAL NOT NULL DEFAULT 5.0,
+    cooldown_seconds REAL NOT NULL DEFAULT 1.0,
+    status TEXT NOT NULL DEFAULT 'running',
+    error TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+);
+CREATE TABLE IF NOT EXISTS bench_levels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    test_id INTEGER NOT NULL,
+    level INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    requests INTEGER,
+    ok INTEGER,
+    fail INTEGER,
+    elapsed_ms INTEGER,
+    actual_rps REAL,
+    ok_rps REAL,
+    avg_latency_ms INTEGER,
+    p50_latency_ms INTEGER,
+    unique_ips INTEGER,
+    errors TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_bench_levels_test ON bench_levels(test_id, seq);
 CREATE INDEX IF NOT EXISTS idx_samples_run ON samples(run_id, vendor_id);
 """
 

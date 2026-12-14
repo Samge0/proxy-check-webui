@@ -12,8 +12,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import db, proxy, stats
+from . import bench as bench_mod
 from .config import DEFAULT_TARGET, HOST, PORT
 from .runner import RunManager, recover_interrupted
+from .bench import BenchManager, DEFAULT_LEVELS, parse_levels
 from .db import now_str
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -24,6 +26,7 @@ manager = RunManager()
 async def lifespan(_app: FastAPI):
     db.init_db()
     recover_interrupted()
+    bench_mod.recover_interrupted()
     yield
 
 
@@ -95,6 +98,107 @@ def _get_run_or_404(run_id: int) -> dict:
     if run is None:
         raise HTTPException(404, "任务不存在")
     return run
+
+
+bench_manager = BenchManager()
+
+
+class BenchIn(BaseModel):
+    vendor_id: int
+    levels: str = DEFAULT_LEVELS
+    ramp: bool = True
+    seconds_per_level: float = 5.0
+    cooldown_seconds: float = 1.0
+    timeout_seconds: int = 10
+    target_url: str = DEFAULT_TARGET
+
+
+def _bench_row(test_id: int) -> dict:
+    row = db.query_one("SELECT * FROM bench_tests WHERE id=?", (test_id,))
+    if row is None:
+        raise HTTPException(404, "并发测试不存在")
+    return row
+
+
+@app.post("/api/bench")
+def create_bench(data: BenchIn) -> dict:
+    vendor = db.query_one("SELECT * FROM vendors WHERE id=?", (data.vendor_id,))
+    if vendor is None:
+        raise HTTPException(404, "厂商不存在")
+    try:
+        levels = parse_levels(data.levels)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    record = {
+        "vendor_id": data.vendor_id,
+        "target_url": data.target_url.strip() or DEFAULT_TARGET,
+        "timeout_seconds": max(3, int(data.timeout_seconds)),
+        "levels": ",".join(map(str, levels)),
+        "ramp": 1 if data.ramp else 0,
+        "seconds_per_level": min(30.0, max(2.0, float(data.seconds_per_level))),
+        "cooldown_seconds": min(10.0, max(0.0, float(data.cooldown_seconds))),
+        "status": "running",
+        "started_at": now_str(),
+    }
+    test_id = db.insert("bench_tests", record)
+    cfg = {
+        "levels": levels,
+        "ramp": bool(record["ramp"]),
+        "seconds_per_level": record["seconds_per_level"],
+        "cooldown_seconds": record["cooldown_seconds"],
+        "target_url": record["target_url"],
+        "timeout_seconds": record["timeout_seconds"],
+    }
+    bench_manager.start(test_id, data.vendor_id, cfg)
+    return {"id": test_id}
+
+
+@app.get("/api/bench")
+def list_bench() -> list[dict]:
+    rows = db.query(
+        "SELECT b.*, v.name AS vendor_name FROM bench_tests b "
+        "LEFT JOIN vendors v ON v.id=b.vendor_id ORDER BY b.id DESC LIMIT 100"
+    )
+    for row in rows:
+        row["alive"] = bench_manager.is_alive(row["id"])
+    return rows
+
+
+@app.get("/api/bench/{test_id}")
+def bench_detail(test_id: int) -> dict:
+    row = _bench_row(test_id)
+    vendor = db.query_one("SELECT name FROM vendors WHERE id=?", (row["vendor_id"],))
+    row["vendor_name"] = vendor["name"] if vendor else f"#{row['vendor_id']}(已删)"
+    levels = db.query("SELECT * FROM bench_levels WHERE test_id=? ORDER BY seq", (test_id,))
+    live = bench_manager.snapshot(test_id) if bench_manager.is_alive(test_id) else None
+    return {"test": row, "levels": levels, "live": live}
+
+
+@app.get("/api/bench/{test_id}/progress")
+def bench_progress(test_id: int) -> dict:
+    _bench_row(test_id)
+    snap = bench_manager.snapshot(test_id)
+    if snap is None:
+        row = _bench_row(test_id)
+        return {"status": row["status"], "error": row["error"], "finished": True}
+    return {**snap, "finished": False}
+
+
+@app.post("/api/bench/{test_id}/stop")
+def stop_bench(test_id: int) -> dict:
+    _bench_row(test_id)
+    if not bench_manager.stop(test_id):
+        raise HTTPException(400, "测试未在运行")
+    return {"ok": True}
+
+
+@app.delete("/api/bench/{test_id}")
+def delete_bench(test_id: int) -> dict:
+    if bench_manager.is_alive(test_id):
+        raise HTTPException(400, "测试运行中，请先停止再删除")
+    db.execute("DELETE FROM bench_levels WHERE test_id=?", (test_id,))
+    db.execute("DELETE FROM bench_tests WHERE id=?", (test_id,))
+    return {"ok": True}
 
 
 @app.get("/")
